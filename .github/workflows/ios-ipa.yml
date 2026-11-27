@@ -4,6 +4,8 @@ name: Build unsigned IPA
 # hardware keyboard/trackpad preview (upstream PR #316) merged in. Sideloadly
 # signs it with a free Apple ID on Windows.
 on:
+  push:
+    branches: [kbd]
   workflow_dispatch:
 
 jobs:

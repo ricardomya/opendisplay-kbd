@@ -127,7 +127,16 @@ final class StreamReceiver: ObservableObject {
     private var cursorUpdatesThisWindow = 0
     private var cursorLostThisWindow = 0
     private var cursorPort: UInt16 { port &+ 1 }
-    private let queue = DispatchQueue(label: "receiver.video")
+    private let queue = DispatchQueue(label: "receiver.video", qos: .userInteractive)
+    private let queueKey = DispatchSpecificKey<UInt8>()
+
+    private func runOnQueue(_ block: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            block()
+        } else {
+            queue.async(execute: block)
+        }
+    }
     // Local camera extension: the sender asks with `cameraConfig`, this
     // streams `ODCM` frames back on the same session.
     private let camera = CameraSource()
@@ -390,6 +399,7 @@ final class StreamReceiver: ObservableObject {
         self.fallbackServiceName = fallbackServiceName
         self.maxEncodeWide = maxEncodeWide
         self.maxEncodeHigh = maxEncodeHigh
+        queue.setSpecific(key: queueKey, value: 1)
         displayLayer.videoGravity = .resizeAspect
         camera.onFrame = { [weak self] data, _ in
             guard let self else { return }
@@ -1181,9 +1191,12 @@ final class StreamReceiver: ObservableObject {
     /// Stamped in *Mac* clock time (our clock + sync offset) so the Mac can
     /// measure touch→injection latency without doing its own clock sync.
     func sendTouch(phase: String, x: Double, y: Double) {
-        var msg: [String: Any] = ["type": "touch", "phase": phase, "x": x, "y": y]
-        if let offset = clockOffsetMs { msg["t"] = nowMs + offset }
-        sendControl(msg)
+        let sentAtMs = nowMs
+        runOnQueue {
+            var msg: [String: Any] = ["type": "touch", "phase": phase, "x": x, "y": y]
+            if let offset = self.clockOffsetMs { msg["t"] = sentAtMs + offset }
+            self.sendControlOnQueue(msg)
+        }
     }
 
     /// One finger in a multi-touch snapshot (tablet touch mode).
@@ -1213,17 +1226,20 @@ final class StreamReceiver: ObservableObject {
     /// rotation is always 0 until Apple Pencil Pro barrel roll is wired up.
     func sendPencil(phase: String, x: Double, y: Double,
                     pressure: Double, azimuth: Double, altitude: Double) {
-        var msg: [String: Any] = [
-            "type": "pencil",
-            "phase": phase,
-            "x": x, "y": y,
-            "pressure": pressure,
-            "azimuth": azimuth,
-            "altitude": altitude,
-            "rotation": 0,   // TODO: UIKit rollAngle once Pencil Pro is available
-        ]
-        if let offset = clockOffsetMs { msg["t"] = nowMs + offset }
-        sendControl(msg)
+        let sentAtMs = nowMs
+        runOnQueue {
+            var msg: [String: Any] = [
+                "type": "pencil",
+                "phase": phase,
+                "x": x, "y": y,
+                "pressure": pressure,
+                "azimuth": azimuth,
+                "altitude": altitude,
+                "rotation": 0,   // TODO: UIKit rollAngle once Pencil Pro is available
+            ]
+            if let offset = self.clockOffsetMs { msg["t"] = sentAtMs + offset }
+            self.sendControlOnQueue(msg)
+        }
     }
 
     func sendProximity(entering: Bool, x: Double, y: Double) {
@@ -1232,6 +1248,13 @@ final class StreamReceiver: ObservableObject {
 
     private func sendControl(_ message: [String: Any], on conn: NWConnection? = nil,
                              completion: (() -> Void)? = nil) {
+        runOnQueue {
+            self.sendControlOnQueue(message, on: conn, completion: completion)
+        }
+    }
+
+    private func sendControlOnQueue(_ message: [String: Any], on conn: NWConnection? = nil,
+                                    completion: (() -> Void)? = nil) {
         guard let conn = conn ?? connection,
               let payload = try? JSONSerialization.data(withJSONObject: message) else {
             completion?()
@@ -1365,7 +1388,7 @@ final class StreamReceiver: ObservableObject {
             guard buffer.distance(from: cursor, to: buffer.endIndex) >= 4 + len else { break }
             let start = buffer.index(cursor, offsetBy: 4)
             let end = buffer.index(start, offsetBy: len)
-            handleAnnexB(Data(buffer[start..<end]))
+            handleAnnexB(buffer[start..<end])
             cursor = end
         }
         buffer.removeSubrange(buffer.startIndex..<cursor)
@@ -1374,8 +1397,13 @@ final class StreamReceiver: ObservableObject {
     // MARK: - Annex B -> CMSampleBuffer
 
     private func handleAnnexB(_ data: Data) {
-        // Local pv 4 audio extension: header then 48 kHz stereo s16 PCM.
-        if data.count > 8, data.prefix(4) == Data("ODAU".utf8) {
+        // Local pv 4 audio extension: header ("ODAU") then 48 kHz stereo s16 PCM.
+        let isAudio = data.withUnsafeBytes { raw -> Bool in
+            guard raw.count > 8 else { return false }
+            let b = raw.bindMemory(to: UInt8.self)
+            return b[0] == 0x4F && b[1] == 0x44 && b[2] == 0x41 && b[3] == 0x55
+        }
+        if isAudio {
             audioFramesReceived += 1
             if audioFramesReceived == 1 || audioFramesReceived % 250 == 0 {
                 Log.info("audio: \(audioFramesReceived) frame(s) rx, \(data.count) bytes")
@@ -1392,91 +1420,108 @@ final class StreamReceiver: ObservableObject {
             return
         }
 
-        // Split on 4-byte start codes (our sender only emits 00 00 00 01).
-        // Bytes before the FIRST start code are the telemetry prefix
-        // ({"cap":…,"snd":…} stamped by the Mac).
-        var nalus: [Data] = []
-        var metaPrefix: Data?
+        // Split on 4-byte start codes (our sender only emits 00 00 00 01) into
+        // zero-based byte ranges so parameter/slice parsing allocates nothing
+        // unless parameter sets change.
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
+            var naluRanges: [Range<Int>] = []
             var naluStart: Int? = nil
             var firstSC: Int? = nil
             var i = 0
-            while i + 4 <= bytes.count {
+            let count = bytes.count
+            while i + 4 <= count {
                 if bytes[i] == 0, bytes[i+1] == 0, bytes[i+2] == 0, bytes[i+3] == 1 {
                     if firstSC == nil { firstSC = i }
-                    if let s = naluStart, s < i { nalus.append(Data(bytes[s..<i])) }
+                    if let s = naluStart, s < i { naluRanges.append(s..<i) }
                     naluStart = i + 4
                     i += 4
                 } else {
                     i += 1
                 }
             }
-            if let s = naluStart, s < bytes.count { nalus.append(Data(bytes[s...])) }
-            if let f = firstSC, f > 0 { metaPrefix = Data(bytes[0..<f]) }
-        }
+            if let s = naluStart, s < count { naluRanges.append(s..<count) }
 
-        var captureMs: Double?
-        var sendMs: Double?
-        if let metaPrefix,
-           let meta = try? JSONSerialization.jsonObject(with: metaPrefix) as? [String: Any] {
-            captureMs = meta["cap"] as? Double
-            sendMs = meta["snd"] as? Double
-        }
-
-        var vclNALUs: [Data] = []
-        var hasIDR = false
-        for nalu in nalus {
-            guard let first = nalu.first else { continue }
-            if streamCodec == "hevc" {
-                guard nalu.count >= 2 else { continue }
-                switch (first >> 1) & 0x3F {
-                case 32:  // VPS
-                    if vps != nalu { vps = nalu; formatDesc = nil }
-                case 33:  // SPS
-                    if sps != nalu { sps = nalu; formatDesc = nil }
-                case 34:  // PPS
-                    if pps != nalu { pps = nalu; formatDesc = nil }
-                case 0...31:
-                    // IRAP (BLA/IDR/CRA) restores references after a flush.
-                    if (16...23).contains((first >> 1) & 0x3F) { hasIDR = true }
-                    vclNALUs.append(nalu)
-                default: break  // AUD, SEI, and other non-picture NALUs
-                }
-            } else {
-                switch first & 0x1F {
-                case 7:                                  // SPS (stream may change
-                    if sps != nalu {                     //  size on rotation)
-                        sps = nalu
-                        formatDesc = nil
-                    }
-                case 8:                                  // PPS
-                    if pps != nalu {
-                        pps = nalu
-                        formatDesc = nil
-                    }
-                case 6: break                            // SEI — skip
-                default:                                 // slice data
-                    if first & 0x1F == 5 { hasIDR = true }   // IDR slice
-                    vclNALUs.append(nalu)
+            var captureMs: Double?
+            var sendMs: Double?
+            if let f = firstSC, f > 0, let base = raw.baseAddress {
+                let metaPrefix = Data(bytes: base, count: f)
+                if let meta = try? JSONSerialization.jsonObject(with: metaPrefix) as? [String: Any] {
+                    captureMs = meta["cap"] as? Double
+                    sendMs = meta["snd"] as? Double
                 }
             }
-        }
-        if formatDesc == nil, let sps, let pps, streamCodec != "hevc" || vps != nil {
-            displayLayer.flushAndRemoveImage()   // drop the previous format's last image
-            if streamCodec == "hevc", let vps {
-                buildHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
-            } else if streamCodec == "h264" {
-                buildFormatDescription(sps: sps, pps: pps)
+
+            func matchesCached(_ cached: Data?, _ range: Range<Int>) -> Bool {
+                guard let cached, cached.count == range.count, let src = raw.baseAddress else { return false }
+                return cached.withUnsafeBytes { cRaw in
+                    guard let cBase = cRaw.baseAddress else { return false }
+                    return memcmp(cBase, src.advanced(by: range.lowerBound), range.count) == 0
+                }
             }
-            // The decoder has no references for the new format; if this frame
-            // is not an IDR, drop the following P-frames until one arrives.
-            waitingForIDR = true
-            requestKeyframeIfNeeded()
+            func copyRange(_ range: Range<Int>) -> Data {
+                guard let src = raw.baseAddress else { return Data() }
+                return Data(bytes: src.advanced(by: range.lowerBound), count: range.count)
+            }
+
+            var vclRanges: [Range<Int>] = []
+            var hasIDR = false
+            for range in naluRanges {
+                guard !range.isEmpty else { continue }
+                let first = bytes[range.lowerBound]
+                if streamCodec == "hevc" {
+                    guard range.count >= 2 else { continue }
+                    let nalType = (first >> 1) & 0x3F
+                    switch nalType {
+                    case 32:  // VPS
+                        if !matchesCached(vps, range) { vps = copyRange(range); formatDesc = nil }
+                    case 33:  // SPS
+                        if !matchesCached(sps, range) { sps = copyRange(range); formatDesc = nil }
+                    case 34:  // PPS
+                        if !matchesCached(pps, range) { pps = copyRange(range); formatDesc = nil }
+                    case 0...31:
+                        // IRAP (BLA/IDR/CRA) restores references after a flush.
+                        if (16...23).contains(nalType) { hasIDR = true }
+                        vclRanges.append(range)
+                    default: break  // AUD, SEI, and other non-picture NALUs
+                    }
+                } else {
+                    let nalType = first & 0x1F
+                    switch nalType {
+                    case 7:                                  // SPS (stream may change size on rotation)
+                        if !matchesCached(sps, range) {
+                            sps = copyRange(range)
+                            formatDesc = nil
+                        }
+                    case 8:                                  // PPS
+                        if !matchesCached(pps, range) {
+                            pps = copyRange(range)
+                            formatDesc = nil
+                        }
+                    case 1...5:                              // VCL slice data
+                        if nalType == 5 { hasIDR = true }    // IDR slice
+                        vclRanges.append(range)
+                    default: break                           // SEI, AUD, filler — skip
+                    }
+                }
+            }
+            if formatDesc == nil, let sps, let pps, streamCodec != "hevc" || vps != nil {
+                displayLayer.flushAndRemoveImage()   // drop the previous format's last image
+                if streamCodec == "hevc", let vps {
+                    buildHEVCFormatDescription(vps: vps, sps: sps, pps: pps)
+                } else if streamCodec == "h264" {
+                    buildFormatDescription(sps: sps, pps: pps)
+                }
+                // The decoder has no references for the new format; if this frame
+                // is not an IDR, drop the following P-frames until one arrives.
+                waitingForIDR = true
+                requestKeyframeIfNeeded()
+            }
+            guard !vclRanges.isEmpty else { return }
+            // All slices of one wire frame go into ONE sample buffer.
+            enqueueFrame(raw, naluRanges: vclRanges, isIDR: hasIDR,
+                         captureMs: captureMs, sendMs: sendMs)
         }
-        guard !vclNALUs.isEmpty else { return }
-        // All slices of one wire frame go into ONE sample buffer.
-        enqueueFrame(vclNALUs, isIDR: hasIDR, captureMs: captureMs, sendMs: sendMs)
     }
 
     private func buildFormatDescription(sps: Data, pps: Data) {
@@ -1549,9 +1594,10 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
-    private func enqueueFrame(_ nalus: [Data], isIDR: Bool,
+    private func enqueueFrame(_ frameBytes: UnsafeRawBufferPointer,
+                              naluRanges: [Range<Int>], isIDR: Bool,
                               captureMs: Double? = nil, sendMs: Double? = nil) {
-        guard let formatDesc else { return }
+        guard let formatDesc, let srcBase = frameBytes.baseAddress else { return }
         // Backgrounded linger: hardware decode is off-limits there, so drop
         // frames at the door instead of feeding a failing display layer at
         // frame rate. setRenderingPaused(false) re-syncs with a keyframe.
@@ -1561,35 +1607,41 @@ final class StreamReceiver: ObservableObject {
             waitingForIDR = false
         }
 
-        // Build one AVCC buffer: each NALU prefixed with 4-byte big-endian length.
-        var avcc = Data(capacity: nalus.reduce(0) { $0 + $1.count + 4 })
-        for nalu in nalus {
-            var len = UInt32(nalu.count).bigEndian
-            avcc.append(Data(bytes: &len, count: 4))
-            avcc.append(nalu)
-        }
+        // Pack one AVCC CMBlockBuffer directly from frameBytes: single copy,
+        // zero intermediate Data allocations per frame.
+        let totalLength = naluRanges.reduce(0) { $0 + 4 + $1.count }
+        guard totalLength > 0 else { return }
 
-        // Allocate a block buffer that OWNS its memory and copy the bytes in —
-        // referencing a transient Swift buffer here is a use-after-free.
         var blockBuffer: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault,
-                memoryBlock: nil,                   // let CoreMedia allocate
-                blockLength: avcc.count,
+                memoryBlock: nil,                   // CoreMedia allocates & owns
+                blockLength: totalLength,
                 blockAllocator: kCFAllocatorDefault,
                 customBlockSource: nil, offsetToData: 0,
-                dataLength: avcc.count, flags: 0,
+                dataLength: totalLength,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
                 blockBufferOut: &blockBuffer) == noErr,
               let blockBuffer else { return }
-        let copyStatus = avcc.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(
-                with: raw.baseAddress!, blockBuffer: blockBuffer,
-                offsetIntoDestination: 0, dataLength: avcc.count)
+
+        var dstPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+                blockBuffer, atOffset: 0,
+                lengthAtOffsetOut: nil, totalLengthOut: nil,
+                dataPointerOut: &dstPtr) == noErr,
+              let dstPtr else { return }
+
+        var offset = 0
+        for range in naluRanges {
+            var len = UInt32(range.count).bigEndian
+            memcpy(dstPtr.advanced(by: offset), &len, 4)
+            offset += 4
+            memcpy(dstPtr.advanced(by: offset), srcBase.advanced(by: range.lowerBound), range.count)
+            offset += range.count
         }
-        guard copyStatus == noErr else { return }
 
         var sample: CMSampleBuffer?
-        var sizeArr = [avcc.count]
+        var sizeArr = [totalLength]
         CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: blockBuffer,
@@ -1620,8 +1672,14 @@ final class StreamReceiver: ObservableObject {
                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
             }
 
-            if displayLayer.status == .failed {
-                Log.info("display layer failed (\(String(describing: displayLayer.error))) — flushing")
+            let needsFlush: Bool
+            if #available(iOS 14.0, macOS 11.0, *) {
+                needsFlush = displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding
+            } else {
+                needsFlush = displayLayer.status == .failed
+            }
+            if needsFlush {
+                Log.info("display layer flush needed (status=\(displayLayer.status.rawValue), err=\(String(describing: displayLayer.error)))")
                 decodeFlushes += 1
                 displayLayer.flush()
                 waitingForIDR = true

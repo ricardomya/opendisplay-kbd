@@ -992,9 +992,16 @@ struct VideoLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VideoView, context: Context) {
-        // videoSize arrives after the format description — re-fit the layers.
-        uiView.configureHardwareInput(receiver: receiver, enabled: hardwareInputEnabled)
-        uiView.setNeedsLayout()
+        let videoSize = receiver.videoSize
+        let swapCmdOpt = UserDefaults.standard.bool(forKey: "swapCommandAndOption")
+        if uiView.needsHardwareInputUpdate(receiver: receiver, enabled: hardwareInputEnabled,
+                                           swapCommandOption: swapCmdOpt) {
+            uiView.configureHardwareInput(receiver: receiver, enabled: hardwareInputEnabled)
+        }
+        // videoSize arrives after the format description — re-fit only when it changes.
+        if uiView.needsVideoLayout(for: videoSize) {
+            uiView.setNeedsLayout()
+        }
     }
 
     static func dismantleUIView(_ uiView: VideoView, coordinator: ()) {
@@ -1005,6 +1012,31 @@ struct VideoLayerView: UIViewRepresentable {
         weak var receiver: StreamReceiver?
         var metalRenderer: MetalVideoRenderer?
         let inputEngine = InputCaptureEngine()
+
+        private weak var configuredReceiver: StreamReceiver?
+        private var configuredHwEnabled: Bool?
+        private var configuredSwapCmdOpt: Bool?
+        private var appliedVideoSize = CGSize(width: -1, height: -1)
+        private var cachedVideoRect: CGRect?
+
+        func needsHardwareInputUpdate(receiver: StreamReceiver, enabled: Bool,
+                                      swapCommandOption: Bool) -> Bool {
+            let changed = configuredReceiver !== receiver
+                || configuredHwEnabled != enabled
+                || configuredSwapCmdOpt != swapCommandOption
+            if changed {
+                configuredReceiver = receiver
+                configuredHwEnabled = enabled
+                configuredSwapCmdOpt = swapCommandOption
+            }
+            return changed
+        }
+
+        func needsVideoLayout(for videoSize: CGSize) -> Bool {
+            guard videoSize != appliedVideoSize else { return false }
+            appliedVideoSize = videoSize
+            return true
+        }
 
         private let cursorLayer: CALayer = {
             let layer = CALayer()
@@ -1102,10 +1134,12 @@ struct VideoLayerView: UIViewRepresentable {
             }
             // Both renderers draw into the video rect; the metal layer scales
             // its drawable to fill its frame, AVSBDL aspect-fits.
+            let rect = videoRect()
+            cachedVideoRect = rect
             if let renderer = metalRenderer {
-                renderer.metalLayer.frame = videoRect() ?? bounds
+                renderer.metalLayer.frame = rect ?? bounds
             } else {
-                layer.sublayers?.first?.frame = videoRect() ?? bounds
+                layer.sublayers?.first?.frame = rect ?? bounds
             }
             CATransaction.commit()
             CATransaction.begin()
@@ -1160,7 +1194,7 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         private func updateCursorLayout() {
-            guard let rect = videoRect(), cursorNormSize != .zero else { return }
+            guard let rect = cachedVideoRect ?? videoRect(), cursorNormSize != .zero else { return }
             cursorLayer.bounds = CGRect(x: 0, y: 0,
                                         width: cursorNormSize.width * rect.width,
                                         height: cursorNormSize.height * rect.height)

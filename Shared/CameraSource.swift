@@ -282,29 +282,34 @@ final class CameraSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     // MARK: - Encoded output (VideoToolbox thread)
 
     fileprivate func handleEncoded(_ sampleBuffer: CMSampleBuffer) {
-        guard running else { return }
         let keyframe = !isNotSync(sampleBuffer)
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard let payload = annexBPayload(sampleBuffer, keyframe: keyframe) else { return }
-        if keyframe {
-            lastKeyframeAt = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        }
+        let timestampMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
-        var frame = ODCMHeader(keyframe: keyframe,
-                               sequence: sequence,
-                               timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
-                               payloadLength: UInt32(payload.count))
-        sequence &+= 1
-        let total = 32 + payload.count
-        guard total <= 1_048_575 else {
-            droppedTooLarge += 1
-            if droppedTooLarge == 1 || droppedTooLarge % 30 == 0 {
-                Log.info("camera: frame too large for the wire (\(total) bytes, \(droppedTooLarge) dropped)")
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            if keyframe {
+                self.lastKeyframeAt = pts
             }
-            return
+
+            let frame = ODCMHeader(keyframe: keyframe,
+                                   sequence: self.sequence,
+                                   timestampMs: timestampMs,
+                                   payloadLength: UInt32(payload.count))
+            self.sequence &+= 1
+            let total = 32 + payload.count
+            guard total <= 1_048_575 else {
+                self.droppedTooLarge += 1
+                if self.droppedTooLarge == 1 || self.droppedTooLarge % 30 == 0 {
+                    Log.info("camera: frame too large for the wire (\(total) bytes, \(self.droppedTooLarge) dropped)")
+                }
+                return
+            }
+            var data = frame.bytes
+            data.append(payload)
+            self.onFrame?(data, keyframe)
         }
-        var data = frame.bytes
-        data.append(payload)
-        onFrame?(data, keyframe)
     }
 
     private func isNotSync(_ sampleBuffer: CMSampleBuffer) -> Bool {

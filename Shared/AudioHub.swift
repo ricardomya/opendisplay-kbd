@@ -40,6 +40,7 @@ final class AudioHub {
     private var voiceActive = false
     private var paused = false
     private var pendingFrames = 0
+    private var playbackGeneration: UInt64 = 0
     private var startFailures = 0
     private var lastStartAttempt: TimeInterval = 0
     private var lastConfigured: TimeInterval = 0
@@ -53,8 +54,11 @@ final class AudioHub {
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
                                            object: nil,
                                            queue: nil) { [weak self] note in
-            guard let self, (note.object as? AVAudioEngine) === self.engine else { return }
-            self.queue.async { self.handleConfigurationChange() }
+            let changed = note.object as? AVAudioEngine
+            self?.queue.async { [weak self] in
+                guard let self, let changed, changed === self.engine else { return }
+                self.handleConfigurationChange()
+            }
         })
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
                                            object: nil,
@@ -93,17 +97,20 @@ final class AudioHub {
         }
 
         pendingFrames += frames
+        let gen = playbackGeneration
         player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
             guard let self else { return }
             self.queue.async {
+                guard self.playbackGeneration == gen else { return }
                 self.pendingFrames = max(0, self.pendingFrames - frames)
             }
         }
 
         // A stalled link can deliver a burst; drop the queue rather than let
-        // latency grow without bound. 300 ms is well past normal jitter.
-        if pendingFrames > 48_000 * 3 / 10 {
+        // latency grow without bound. 180 ms absorbs Wi-Fi jitter while keeping A/V tight.
+        if pendingFrames > 48_000 * 18 / 100 {
             player.stop()
+            playbackGeneration &+= 1
             pendingFrames = 0
             player.play()
         }
@@ -360,6 +367,7 @@ final class AudioHub {
             self.micRunning = false
             self.playbackWanted = false
             self.paused = false
+            self.playbackGeneration &+= 1
             self.pendingFrames = 0
             if self.voiceActive {
                 let input = self.engine.inputNode
